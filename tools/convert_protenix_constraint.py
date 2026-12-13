@@ -674,6 +674,19 @@ def derive_dims(sd: TrackedSD) -> dict:
     opm_l = sd.raw_tensor('msa_module.blocks.0.outer_product_mean_msa.linear_1.weight')
     tri_p = sd.raw_tensor('pairformer_stack.blocks.0.tri_mul_out.linear_a_p.weight')
     tri_a = sd.raw_tensor('pairformer_stack.blocks.0.tri_att_start.linear.weight')
+    tri_q = sd.raw_tensor('pairformer_stack.blocks.0.tri_att_start.mha.linear_q.weight')
+    single_z = sd.raw_tensor('pairformer_stack.blocks.0.attention_pair_bias.linear_nobias_z.weight')
+    single_q = sd.raw_tensor('pairformer_stack.blocks.0.attention_pair_bias.attention.linear_q.weight')
+    diff_z = sd.raw_tensor('diffusion_module.diffusion_transformer.blocks.0.attention_pair_bias.linear_nobias_z.weight')
+    diff_q = sd.raw_tensor('diffusion_module.diffusion_transformer.blocks.0.attention_pair_bias.attention.linear_q.weight')
+    atom_z = sd.raw_tensor(
+        'input_embedder.atom_attention_encoder.atom_transformer.diffusion_transformer.blocks.0.'
+        'attention_pair_bias.linear_nobias_z.weight'
+    )
+    atom_q = sd.raw_tensor(
+        'input_embedder.atom_attention_encoder.atom_transformer.diffusion_transformer.blocks.0.'
+        'attention_pair_bias.attention.linear_q.weight'
+    )
     sinit = sd.raw_tensor('linear_no_bias_sinit.weight')
     dgram = sd.raw_tensor('distogram_head.linear.weight')
     # Do not mark these probe reads as "used" yet; the mappers will read them.
@@ -681,6 +694,14 @@ def derive_dims(sd: TrackedSD) -> dict:
 
     msa_H = int(msa_z.shape[0])
     msa_D = int(msa_v.shape[0]) // msa_H
+    pair_H = int(tri_a.shape[0])
+    pair_D = int(tri_q.shape[0]) // pair_H
+    single_H = int(single_z.shape[0])
+    single_D = int(single_q.shape[0]) // single_H
+    diff_H = int(diff_z.shape[0])
+    diff_D = int(diff_q.shape[0]) // diff_H
+    atom_H = int(atom_z.shape[0])
+    atom_D = int(atom_q.shape[0]) // atom_H
     return dict(
         n_msa=count('msa_module.blocks'),
         n_pairformer=count('pairformer_stack.blocks'),
@@ -693,7 +714,14 @@ def derive_dims(sd: TrackedSD) -> dict:
         c_z=int(tri_p.shape[0]),
         c_s=int(sinit.shape[0]),
         num_bins=int(dgram.shape[0]),
-        pair_H=int(tri_a.shape[0]),
+        pair_H=pair_H,
+        pair_D=pair_D,
+        single_H=single_H,
+        single_D=single_D,
+        diff_H=diff_H,
+        diff_D=diff_D,
+        atom_H=atom_H,
+        atom_D=atom_D,
         msa_H=msa_H,
         msa_D=msa_D,
         opm_hidden=int(opm_l.shape[0]),
@@ -794,32 +822,78 @@ def encode_record(scope: str, name: str, arr: np.ndarray) -> bytes:
     return hdr + sb + nb + db + struct.pack(f'<{len(shape)}i', *shape) + buf
 
 
+def _invalidate_raw_cache(blob_path: Path, publish_from: Path | None = None) -> None:
+    """Atomically publish `publish_from` -> `blob_path` (if given) and remove stale `<blob>.raw/` under lock."""
+    raw_dir = Path(f'{blob_path}.raw')
+    lock_path = Path(f'{blob_path}.raw.lock')
+    if publish_from is None and not raw_dir.exists():
+        return
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    if fcntl is not None and (raw_dir.exists() or lock_path.exists()):
+        with open(lock_path, 'a+b') as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                if publish_from is not None:
+                    os.replace(publish_from, blob_path)
+                if raw_dir.exists():
+                    shutil.rmtree(raw_dir)
+                    print(f'  invalidated stale decompressed cache {raw_dir}')
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    else:
+        if publish_from is not None:
+            os.replace(publish_from, blob_path)
+        if raw_dir.exists():
+            shutil.rmtree(raw_dir)
+            print(f'  invalidated stale decompressed cache {raw_dir}')
+
+
 def write_zst_records(out_path: Path, records: list[tuple[str, str, np.ndarray]], level: int = 10) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(out_path.suffix + '.part')
     try:
-        import zstandard
-        with open(tmp, 'wb') as fh:
-            with zstandard.ZstdCompressor(level=level).stream_writer(fh) as comp:
-                for scope, name, arr in records:
-                    comp.write(encode_record(scope, name, arr))
-    except ImportError:
-        zstd_bin = shutil.which('zstd')
-        if not zstd_bin:
-            raise RuntimeError('Neither python `zstandard` nor `zstd` CLI is installed')
-        with open(tmp, 'wb') as fh:
-            proc = subprocess.Popen([zstd_bin, f'-{level}', '-q', '-c'], stdin=subprocess.PIPE, stdout=fh)
-            assert proc.stdin is not None
-            for scope, name, arr in records:
-                proc.stdin.write(encode_record(scope, name, arr))
-            proc.stdin.close()
-            rc = proc.wait()
-            if rc != 0:
-                raise RuntimeError(f'zstd failed with exit code {rc}')
-    os.replace(tmp, out_path)
+        try:
+            import zstandard
+            with open(tmp, 'wb') as fh:
+                with zstandard.ZstdCompressor(level=level).stream_writer(fh) as comp:
+                    for scope, name, arr in records:
+                        comp.write(encode_record(scope, name, arr))
+        except ImportError:
+            zstd_bin = shutil.which('zstd')
+            if not zstd_bin:
+                raise RuntimeError('Neither python `zstandard` nor `zstd` CLI is installed')
+            with open(tmp, 'wb') as fh:
+                proc = subprocess.Popen([zstd_bin, f'-{level}', '-q', '-c'], stdin=subprocess.PIPE, stdout=fh)
+                assert proc.stdin is not None
+                try:
+                    for scope, name, arr in records:
+                        proc.stdin.write(encode_record(scope, name, arr))
+                finally:
+                    proc.stdin.close()
+                rc = proc.wait()
+                if rc != 0:
+                    raise RuntimeError(f'zstd failed with exit code {rc}')
+        _invalidate_raw_cache(out_path, publish_from=tmp)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
-def convert(checkpoint: Path, out_dir: Path, scheme: str = 'int8', level: int = 10) -> Path:
+def convert(checkpoint: Path, out_dir: Path, scheme: str = 'int8', level: int = 10,
+            replace: bool = False) -> Path:
+    fname = 'protenix05_constraint.bin.zst' if scheme == 'fp32' else f'protenix05_constraint.{scheme}.bin.zst'
+    out_path = out_dir / fname
+    siblings = sorted(p for p in out_dir.glob('*.bin.zst') if p != out_path) if out_dir.exists() else []
+    if siblings and not replace:
+        names = ', '.join(p.name for p in siblings)
+        raise RuntimeError(
+            f'{out_dir} already holds another blob ({names}); cf-af3 requires exactly one *.bin.zst per '
+            f'directory. Pass --replace to remove old blob(s) and their .raw caches, or use a separate --out-dir.'
+        )
+
     print(f'Loading {checkpoint} (CPU)...')
     ck = torch.load(str(checkpoint), map_location='cpu', weights_only=False)
     raw = ck['model'] if isinstance(ck, dict) and 'model' in ck else ck
@@ -836,15 +910,19 @@ def convert(checkpoint: Path, out_dir: Path, scheme: str = 'int8', level: int = 
     params: dict[str, dict[str, np.ndarray]] = {}
     map_input_embeddings(sd, params)
     map_msa_stack(sd, params, n_blocks=d['n_msa'], msa_H=d['msa_H'], msa_D=d['msa_D'],
-                  pair_H=d['pair_H'], pair_D=32, opm_hidden=d['opm_hidden'])
+                  pair_H=d['pair_H'], pair_D=d['pair_D'], opm_hidden=d['opm_hidden'])
     map_pairformer_stack(sd, params, n_blocks=d['n_pairformer'],
-                         pair_H=d['pair_H'], pair_D=32, single_H=16, single_D=24)
+                         pair_H=d['pair_H'], pair_D=d['pair_D'], single_H=d['single_H'], single_D=d['single_D'])
     map_confidence_head(sd, params, n_layers=d['n_confidence'],
-                        pair_H=d['pair_H'], pair_D=32, single_H=16, single_D=24, c_s=d['c_s'])
+                        pair_H=d['pair_H'], pair_D=d['pair_D'], single_H=d['single_H'], single_D=d['single_D'], c_s=d['c_s'])
     map_distogram_head(sd, params)
-    map_evoformer_conditioning(sd, params, n_atom=d['n_input_atom_enc'])
-    map_diffusion(sd, params, n_token=d['n_diff_token'], n_super=max(1, d['n_diff_token'] // 4),
-                  n_atom_enc=d['n_diff_atom_enc'], n_atom_dec=d['n_diff_atom_dec'])
+    map_evoformer_conditioning(sd, params, n_atom=d['n_input_atom_enc'], atom_H=d['atom_H'], atom_D=d['atom_D'])
+    assert d['n_diff_token'] > 0 and d['n_diff_token'] % 4 == 0, (
+        f'n_diff_token ({d["n_diff_token"]}) must be a positive multiple of 4'
+    )
+    map_diffusion(sd, params, n_token=d['n_diff_token'], n_super=d['n_diff_token'] // 4,
+                  n_atom_enc=d['n_diff_atom_enc'], n_atom_dec=d['n_diff_atom_dec'],
+                  diff_H=d['diff_H'], diff_D=d['diff_D'], atom_H=d['atom_H'], atom_D=d['atom_D'])
     map_constraint_embedder(sd, params, c_z=d['c_z'])
 
     # Audit: every checkpoint key must either be consumed or explicitly listed in DEAD_KEY_PATTERNS.
@@ -880,9 +958,12 @@ def convert(checkpoint: Path, out_dir: Path, scheme: str = 'int8', level: int = 
     n_fp32 = sum(1 for _, _, a in qrecords if a.dtype == np.float32)
     print(f'  written records: {len(qrecords)} (int8={n_int8}, fp16={n_fp16}, fp32={n_fp32})')
 
-    fname = 'protenix05_constraint.bin.zst' if scheme == 'fp32' else f'protenix05_constraint.{scheme}.bin.zst'
-    out_path = out_dir / fname
     write_zst_records(out_path, qrecords, level=level)
+    if siblings and replace:
+        for old in siblings:
+            _invalidate_raw_cache(old)
+            old.unlink(missing_ok=True)
+            print(f'  removed previous blob {old}')
     size_mb = out_path.stat().st_size / (1024 * 1024)
     print(f'Wrote {out_path} ({size_mb:.1f} MB)')
     return out_path
@@ -897,8 +978,11 @@ def main() -> None:
     ap.add_argument('--scheme', choices=('int8', 'fp16', 'fp32'), default='int8',
                     help='Weight storage scheme (default: int8)')
     ap.add_argument('--zstd-level', type=int, default=10, help='zstd compression level (default: 10)')
+    ap.add_argument('--replace', action='store_true',
+                    help='Remove any existing sibling *.bin.zst (and its .raw cache) in --out-dir')
     args = ap.parse_args()
-    convert(Path(args.checkpoint).expanduser(), Path(args.out_dir).expanduser(), args.scheme, args.zstd_level)
+    convert(Path(args.checkpoint).expanduser(), Path(args.out_dir).expanduser(),
+            args.scheme, args.zstd_level, replace=args.replace)
 
 
 if __name__ == '__main__':

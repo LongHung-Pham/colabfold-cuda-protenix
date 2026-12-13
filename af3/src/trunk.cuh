@@ -892,6 +892,7 @@ inline void protenixConstraints(float* pair, size_t pairs, size_t totalPairs, in
     WITH_PT(p16, addPairBias<PT>(pair, W(pre + "protenixSubstructureZero"), first, pairs, C));
     return;
   }
+  checkProtenixConstraintWeights(pre, C);
   ConstraintTable ct = protenixConstraintTable(pre, totalPairs, C);
   WITH_PT(p16, addConstraintTable<PT>(pair, ct, first, pairs, C));
 }
