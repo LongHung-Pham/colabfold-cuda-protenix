@@ -515,7 +515,7 @@ inline double familyFitTimes() {
   if (M.flag("trunk.dialect.groupedOuterProduct")) return CHAI1_FIT_TIMES;
   if (M.flag("trunk.dialect.msaDoubleAddPair")) return BOLTZ2_FIT_TIMES;
   if (M.flag("trunk.dialect.pairMixer")) return MOL1_FIT_TIMES;
-  if (M.flag("trunk.dialect.protenixScores")) return PROTENIX2_FIT_TIMES;
+  if (M.flag("trunk.dialect.protenixScores") && !M.flag("trunk.dialect.noTemplate")) return PROTENIX2_FIT_TIMES;
   return 1.0;
 }
 inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
@@ -873,6 +873,28 @@ inline void helicoContacts(float* pair, size_t pairs, int C, const std::string& 
   ConstraintTable ct{Fdev("batch.contactState"), W(pre + "helicoContact"), 3};
   WITH_PT(p16, addConstraintTable<PT>(pair, ct, first, pairs, C));
 }
+// protenix_base_constraint_v0.5.0: pocket/contact/contact_atom linear embedders + constant substructure_z_embedder(0)
+// bias, all added once into z_init. Even on an unconstrained job, substructure_z_embedder(0) is non-zero and must be
+// added to every pair.
+inline void protenixConstraints(float* pair, size_t pairs, size_t totalPairs, int C, const std::string& pre, bool p16, size_t first) {
+  const bool hasBias = hasW(pre + "protenixSubstructureZero");
+  const bool hasInput = M.has("batch.protenixPocket") || M.has("batch.protenixContactMax") || M.has("batch.protenixContactAtomMax");
+  if (!hasBias && !hasInput) return;
+  if (!hasBias) {
+    fprintf(stderr, "the input carries Protenix constraints and these weights have no protenix_substructure_zero\n");
+    lfExit(1);
+  }
+  if (lenW(pre + "protenixSubstructureZero") != (size_t)C) {
+    fprintf(stderr, "protenixSubstructureZero is %zu, expected %d\n", lenW(pre + "protenixSubstructureZero"), C);
+    lfExit(1);
+  }
+  if (!hasInput) {
+    WITH_PT(p16, addPairBias<PT>(pair, W(pre + "protenixSubstructureZero"), first, pairs, C));
+    return;
+  }
+  ConstraintTable ct = protenixConstraintTable(pre, totalPairs, C);
+  WITH_PT(p16, addConstraintTable<PT>(pair, ct, first, pairs, C));
+}
 // ---------------------------------------------------------------- the trunk's pair in bf16 (t.p16)
 // Outside the pair-track updates (which read PAIR16) the trunk's own reads and writes of its pair go through
 // these, given the flag: a LayerNorm of pair rows, and a GEMM's output added into them (cuBLAS takes no bf16
@@ -1042,6 +1064,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   }
   bondTypeEmbed(base, hf + hp, C, E, t.p16, hf);
   helicoContacts(base, hf + hp, C, E, t.p16, hf);
+  protenixConstraints(base, hf + hp, pairs, C, E, t.p16, hf);
   onSeam("z_init_generic", t.pair, pairs * C);
   if (shortPair(pairs, C)) releaseScratch({ "emb.prevln", "emb.prevproj", "p16." });   // (not held into the template stack)
   templateEmbedding<T>(t, t.pair);     // its projection accumulated into the pair (it reads the pair first)
@@ -1205,6 +1228,7 @@ __global__ void addScaledK(float* y, const float* x, float s, size_t n) {
 }
 template <class T>
 void templateEmbedding(Trunk& t, float* out) {
+  if (M.flag("trunk.dialect.noTemplate")) return;
   int n = t.n, Cq = t.C;
   // no slot that counts (boltz2's empty ones weigh zero): the stack would add outputLinear(relu(0)) - nothing, the
   // projection has no bias - so none of its pair-sized buffers is made (8.8 GB a rank at 16,549 tokens on 8 x 40 GB,
